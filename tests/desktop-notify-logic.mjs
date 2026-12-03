@@ -42,6 +42,21 @@ assert.deepEqual(plugin.buildDesktopFocusArgs('windows'), ['cmd', ['/c', 'start'
 assert.deepEqual(plugin.buildDesktopFocusArgs('macos'), ['open', ['dsh://open']])
 assert.deepEqual(plugin.buildDesktopFocusArgs('linux'), ['xdg-open', ['dsh://open']])
 assert.equal(plugin.buildDesktopFocusArgs(undefined), undefined, '未知平台无置前动作')
+
+// 点击通知的置前启动器必须无窗口：Windows Terminal 当默认终端后，直接拉
+// powershell.exe 会弹出黑色终端窗口（-WindowStyle Hidden 管不住 WT）。
+const focusArgv = plugin.focusRaiseArgv('dshfocus://focus/49320/sess-1')
+assert.ok(focusArgv.cmd.length > 0)
+assert.equal(focusArgv.args.at(-1), 'dshfocus://focus/49320/sess-1', '点击 URL 必须原样透传给置前脚本')
+if (IS_WIN) {
+  assert.match(focusArgv.cmd, /wscript\.exe$/i, 'Windows 应经 wscript.exe（GUI 子系统）承载，避免创建终端窗口')
+  assert.ok(focusArgv.args.includes('//nologo'))
+  assert.ok(focusArgv.args.some(arg => arg.endsWith('focus-raise.vbs')), '应启动 focus-raise.vbs')
+  const registry = plugin.focusRaiseRegistryCommand()
+  assert.match(registry, /wscript\.exe/i)
+  assert.ok(registry.endsWith('"%1"'), '协议命令以 "%1" 收尾（系统替换成点击的 URL）')
+  assert.ok(!/"?powershell\.exe"?\s+-NoProfile/.test(registry.replace(/^.*?wscript\.exe/i, '')), '协议命令不再直接拉 powershell')
+}
 console.log('PURE-FNS-OK')
 
 /** 独立仿真实例：裸 cordis 上下文 + 伪 webServer（捕获路由 handler）+ 平台通道兜底可观测（notifyCommand 写文件）。 */

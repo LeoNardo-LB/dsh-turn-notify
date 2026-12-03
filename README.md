@@ -306,6 +306,14 @@ dev/beta 同号）。所有升版经 `scripts/version.sh dev|beta|stable` 完成
   抛错，250ms 重试至列表到达、至多 15s），并 POST 广播让其它标签页
   同步切换（Windows toast 模式的落地页同此）。
 
+**Windows 点击不弹黑色终端窗口**（0.2.2-dev.20+）：`dshfocus://` 的
+注册命令改由 `wscript.exe` 承载 `lib/focus-raise.vbs`（GUI 子系统 +
+`Run(..., 0)` 隐藏样式）。此前命令直接写 `powershell.exe -WindowStyle
+Hidden`：Windows Terminal 当默认终端后，窗口由 WT 创建，`-WindowStyle
+Hidden` 只隐藏 conhost 自己的窗口，WT 窗口照样亮到脚本退出（点击通知时
+那个黑框，1~2 秒）。所有 `reg` / PowerShell 子进程同时补了
+`windowsHide`，Electron 主进程拉起它们时同样不建窗口。
+
 Windows 音效（单音源原则，默认 = 系统通知音）：默认（soundFile 留空）
 用通知自带的系统通知音，不再叠 SoundPlayer；显式配置 soundFile 时才
 静音通知 + SoundPlayer 播自定义文件；`sound: false` 全静音（balloon

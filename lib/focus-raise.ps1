@@ -37,8 +37,25 @@ function Get-Query($u) {
   return $q
 }
 
+# 点击目标有两种写法：dshfocus://focus?port=<端口>&session=<ID>（query 形式），
+# 以及 dshfocus://focus/<端口>/<会话ID>（路径形式，插件当前用它：不含 & 更稳）。
+# 两种都要认，否则点击只会置前、不会切到目标会话。
+function Resolve-Target($u) {
+  $q = Get-Query $u
+  if (-not $q.ContainsKey('port')) {
+    $bare = ($u -split '[?#]')[0]
+    $path = ($bare -replace '^[A-Za-z][A-Za-z0-9+.\-]*://', '')
+    $seg = @($path.Split('/') | Where-Object { $_ -ne '' })
+    if ($seg.Count -ge 3 -and $seg[0] -ieq 'focus') {
+      $q['port'] = $seg[1]
+      $q['session'] = $seg[2]
+    }
+  }
+  return $q
+}
+
 try {
-  $q = Get-Query $Url
+  $q = Resolve-Target $Url
   $port = [string]$q['port']
   $session = [string]$q['session']
   if ($port -match '^[0-9]{1,5}$' -and $session -match '^[A-Za-z0-9_-]{1,80}$') {

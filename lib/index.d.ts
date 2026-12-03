@@ -157,6 +157,20 @@ export interface Config {
     minRunMs: number;
 }
 export declare const Config: Schema<Config>;
+/**
+ * 点击通知 → 系统按 dshfocus:// 注册的 command 调起置前脚本。命令里若直接写
+ * powershell.exe，在 Windows Terminal 当默认终端时会弹出一个黑色终端窗口：
+ * `-WindowStyle Hidden` 只隐藏 conhost 自己的窗口，WT 的窗口照样由它创建，
+ * 而且一直亮到脚本退出（1~2 秒）——点击通知时那个黑框就是这么来的。
+ * 改由 wscript.exe（GUI 子系统）承载：focus-raise.vbs 里 Run(..., 0) 以隐藏
+ * 样式创建 powershell 的控制台，全程没有任何可见窗口。
+ */
+export declare function focusRaiseArgv(url: string): {
+    cmd: string;
+    args: string[];
+};
+/** 注册表 URL 协议 command：开关项原样，路径加引号，点击的 URL 以 "%1" 占位。 */
+export declare function focusRaiseRegistryCommand(): string;
 /** 注册 AUMID 的显示名与图标（HKCU，幂等，无需管理员）。 */
 export declare function ensureAumidRegistration(): void;
 /**
