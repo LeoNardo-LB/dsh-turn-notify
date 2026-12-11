@@ -208,7 +208,22 @@ WinRT 类型加载——即解码/解析/转义全部正确，**仅 toast 的最
 - **诊断日志**：`%TEMP%\dsh-turn-notify.log`（`diagLog`，默认开，上限 256KB）
   记录页面长轮询在线/离线、每次 focus 投递的唤醒数、通知/跳过决策——桌面宿主
   的 stdout 不落盘，排查"点击不跳转/该响没响"看它。
-## 噪音过滤
+- **点击延迟与启动器两跳（0.2.2-dev.21）**：点击链路曾是 wscript → VBS →
+  powershell.exe 5.1 → Add-Type 现场编译 → curl.exe，实测从启动到窗口置前
+  约 1.1s（机器有负载更久），用户感知"点了要等 1~3 秒"。现在首跳就在 VBS 里
+  做完用户真正等待的事：进程内 POST 投递（wscript 启动后约 30ms）+ ALT 解锁
+  前台 + `WshShell.AppActivate` 轻量置前（可见但被遮挡的窗口，受控实测
+  启动→前台 89ms）；`AppActivate` 看不到隐藏窗口（返回 False）= 窗口收在托盘，
+  此时才 `dsh://open`（进程内 WMI 确认应用还在跑才会拉，过期通知不会把应用
+  拉起来），随后它一可激活即置前。PowerShell 链退居兜底（前台锁、通知中心
+  flyout 等场景），并认首跳带回执的 `?vbs=<n>` 标记不重复投递。
+- **为什么不是原生 exe**：试过用系统自带 csc 编译一个小启动器（启动约 30ms），
+  但开发机上 Smart App Control 直接拦截新编译的未签名程序（"An Application
+  Control policy has blocked this file"）；wscript/powershell 是微软签名的
+  宿主，不受影响，所以首跳选 VBS。
+- **AppActivate 的边界**：它按标题精确/前缀/后缀匹配可见窗口，最小化的窗口
+  不一定能恢复——这部分仍由脚本链的 `SwitchToThisWindow` 兜底；脚本链日志里的
+  `fg-before=[…]` 记录它动手前的前台窗口，可据此判断首跳是否已置前成功。## 噪音过滤
 
 - rootOnly（默认开）：只通知根会话（判据 `origin !== 'subagent'`，
   fork 属于顶层），子代理/后台任务不响。
@@ -333,12 +348,18 @@ dev/beta 同号）。所有升版经 `scripts/version.sh dev|beta|stable` 完成
   同步切换（Windows toast 模式的落地页同此）。
 
 **Windows 点击不弹黑色终端窗口**（0.2.2-dev.20+）：`dshfocus://` 的
-注册命令改由 `wscript.exe` 承载 `lib/focus-raise.vbs`（GUI 子系统 +
-`Run(..., 0)` 隐藏样式）。此前命令直接写 `powershell.exe -WindowStyle
-Hidden`：Windows Terminal 当默认终端后，窗口由 WT 创建，`-WindowStyle
-Hidden` 只隐藏 conhost 自己的窗口，WT 窗口照样亮到脚本退出（点击通知时
-那个黑框，1~2 秒）。所有 `reg` / PowerShell 子进程同时补了
+注册命令改由 `wscript.exe //nologo //B` 承载 `lib/focus-raise.vbs`（GUI 子系统 +
+`Run(..., 0)` 隐藏样式 + 批量模式不弹报错框）。此前命令直接写 `powershell.exe
+-WindowStyle Hidden`：Windows Terminal 当默认终端后，窗口由 WT 创建，
+`-WindowStyle Hidden` 只隐藏 conhost 自己的窗口，WT 窗口照样亮到脚本退出
+（点击通知时那个黑框，1~2 秒）。所有 `reg` / PowerShell 子进程同时补了
 `windowsHide`，Electron 主进程拉起它们时同样不建窗口。
+
+**点击后多快出窗口**（0.2.2-dev.21+）：首跳在 VBS 里完成投递与置前——窗口
+可见但被别的窗口挡住时，点击后约 0.1~0.2 秒到前台；窗口收在托盘时先
+`dsh://open` 让 Electron 自己 show（约 0.3~1 秒），再立即置前。脚本链
+`focus-raise.ps1` 随后启动做兜底置前与投递确认，不拖慢首跳。每一步都记在
+`%TEMP%\dsh-focus-raise.log`（`vbs …` = 首跳，`ps …` = 脚本链）。
 
 Windows 音效（单音源原则，默认 = 系统通知音）：默认（soundFile 留空）
 用通知自带的系统通知音，不再叠 SoundPlayer；显式配置 soundFile 时才

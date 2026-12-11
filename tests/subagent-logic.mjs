@@ -61,6 +61,7 @@ const config = {
   fallbackMessage: '回复结束',
   questionChars: 40,
   minRunMs: 0,
+  diagLog: false, // 测试实例不写用户机器上的真实诊断日志
   presenceTimeoutMs: 15000,
 }
 ctx.plugin(plugin, config)

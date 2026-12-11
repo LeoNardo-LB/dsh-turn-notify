@@ -311,9 +311,14 @@ const WSCRIPT_EXE = join(SYSTEM32, 'wscript.exe')
  * 而且一直亮到脚本退出（1~2 秒）——点击通知时那个黑框就是这么来的。
  * 改由 wscript.exe（GUI 子系统）承载：focus-raise.vbs 里 Run(..., 0) 以隐藏
  * 样式创建 powershell 的控制台，全程没有任何可见窗口。
+ *
+ * 首跳就在 VBS 里做完用户真正等待的事（进程内 POST 投递 + AppActivate 轻量
+ * 置前，实测点击后约 0.1~0.2s 窗口即到前台）；PowerShell 链退居兜底。//B
+ * 批量模式：脚本任何错误都不弹 WSH 报错框（首跳全程 On Error Resume Next，
+ * //B 是第二道保险）。
  */
 export function focusRaiseArgv(url: string): { cmd: string; args: string[] } {
-  if (FOCUS_RAISE_LAUNCHER !== '') return { cmd: WSCRIPT_EXE, args: ['//nologo', FOCUS_RAISE_LAUNCHER, url] }
+  if (FOCUS_RAISE_LAUNCHER !== '') return { cmd: WSCRIPT_EXE, args: ['//nologo', '//B', FOCUS_RAISE_LAUNCHER, url] }
   // 包内缺少 VBS（旧版本/裁剪安装）：退回旧命令，行为同 0.2.2-dev.19 之前。
   return {
     cmd: POWERSHELL_EXE,
@@ -910,8 +915,14 @@ export function apply(ctx: Context, config: Config) {
   const FOCUS_QUEUE_MAX = 32
   /** 同一会话在该窗口内的重复投递（置前脚本的确认重试）只唤醒、不重复入队。 */
   const FOCUS_DEDUPE_MS = 3000
-  /** 上一次记录到诊断日志的挂起长轮询数（0 ↔ n 的边沿才记一行）。 */
+  /**
+   * 诊断日志里的"页面在线"状态。长轮询每 pollHoldMs 到期一次、页面几毫秒内即续接，
+   * 到期边沿若直接记"离线"就是每 7.5s 两行噪音（还会把有用的投递记录冲掉）——
+   * 等待者归零后先观察 OFFLINE_GRACE_MS，期间没有新轮询到达才真的记离线。
+   */
+  const OFFLINE_GRACE_MS = 5000
   let waitersLogged = 0
+  let offlineTimer: ReturnType<typeof setTimeout> | undefined
 
   const trimFocusQueue = (): void => {
     const now = Date.now()
@@ -931,9 +942,24 @@ export function apply(ctx: Context, config: Config) {
 
   const noteWaiters = (why: string): void => {
     const n = focusWaiters.size
-    if (n === 0 && waitersLogged > 0) diag('页面离线：已无挂起长轮询（' + why + '）')
-    else if (n > 0 && waitersLogged === 0) diag('页面在线：挂起长轮询 ' + n + ' 个（' + why + '）')
-    waitersLogged = n
+    if (n > 0) {
+      if (offlineTimer !== undefined) {
+        clearTimeout(offlineTimer)
+        offlineTimer = undefined
+      }
+      if (waitersLogged === 0) diag('页面在线：挂起长轮询 ' + n + ' 个（' + why + '）')
+      waitersLogged = n
+      return
+    }
+    if (waitersLogged === 0 || offlineTimer !== undefined) return // 本就离线 / 已在观察
+    offlineTimer = setTimeout(() => {
+      offlineTimer = undefined
+      waitersLogged = 0
+      diag('页面离线：' + OFFLINE_GRACE_MS + 'ms 内无页面长轮询（最后一次离开：' + why + '）')
+    }, OFFLINE_GRACE_MS)
+    if (typeof offlineTimer === 'object' && offlineTimer !== null && 'unref' in offlineTimer) {
+      ;(offlineTimer as { unref(): void }).unref()
+    }
   }
 
   /** 唤醒全部挂起长轮询；返回被唤醒的个数（点击链路据此确认送达）。 */
@@ -1985,6 +2011,7 @@ export function apply(ctx: Context, config: Config) {
   ctx.effect(() => () => {
     for (const sessionId of pendingQuiet.keys()) cancelQuiet(sessionId)
     for (const sessionId of pendingSubagentQuiet.keys()) cancelSubagentQuiet(sessionId)
+    if (offlineTimer !== undefined) clearTimeout(offlineTimer)
     log('disposed')
   })
 }

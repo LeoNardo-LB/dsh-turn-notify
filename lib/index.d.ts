@@ -168,6 +168,11 @@ export declare const Config: Schema<Config>;
  * 而且一直亮到脚本退出（1~2 秒）——点击通知时那个黑框就是这么来的。
  * 改由 wscript.exe（GUI 子系统）承载：focus-raise.vbs 里 Run(..., 0) 以隐藏
  * 样式创建 powershell 的控制台，全程没有任何可见窗口。
+ *
+ * 首跳就在 VBS 里做完用户真正等待的事（进程内 POST 投递 + AppActivate 轻量
+ * 置前，实测点击后约 0.1~0.2s 窗口即到前台）；PowerShell 链退居兜底。//B
+ * 批量模式：脚本任何错误都不弹 WSH 报错框（首跳全程 On Error Resume Next，
+ * //B 是第二道保险）。
  */
 export declare function focusRaiseArgv(url: string): {
     cmd: string;

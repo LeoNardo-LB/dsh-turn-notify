@@ -48,6 +48,7 @@ const config = {
   fallbackMessage: '回复结束',
   questionChars: 40,
   minRunMs: 0,
+  diagLog: false, // 测试实例不写用户机器上的真实诊断日志（%TEMP%\dsh-turn-notify.log）
   presenceTimeoutMs: 600, // → pollHoldMs=300ms：H2 空轮询挂起时长短且确定
 }
 // 版本日志（v0.2.2-dev.8+）：每行前缀 [turn-notify v<版本>]——任意一行
