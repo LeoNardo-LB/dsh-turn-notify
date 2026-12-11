@@ -160,7 +160,8 @@ for (const fn of bodyChunks) fn(Buffer.from(JSON.stringify({ sessionId: 'sim-foc
 bodyEmitter._end()
 await postP
 await postRes.done
-assert.equal(postRes.res.code, 204, 'POST focus 应回 204')
+assert.equal(postRes.res.code, 200, 'POST focus 应回 200 投递回执')
+assert.deepEqual(JSON.parse(postRes.res.body), { ok: true, delivered: 1 }, '回执 delivered = 被唤醒的挂起长轮询个数（置前脚本据此确认送达）')
 await h1p
 assert.ok(h1result !== null && h1result.code === 200, '唤醒后 focus-wait 应回 200')
 const payload = JSON.parse(h1result.body)
@@ -231,6 +232,49 @@ const click3 = await postJson(clickHandler, {})
 assert.equal(JSON.parse(click3.body).open, true, '非法 body open=true 兜底（调用方开深链）')
 console.log('CLICK-ROUTE-OK：在线 open=false 入队唤醒 / 离线 open=true / 非法兜底')
 
+// H4: 客户端断开 → 等待者立即摘除。桌面窗口转后台后 Chromium 掐断页面的长轮询，
+// 不摘除就是"幽灵等待者"：在线判定（open/delivered/桌面通知直投）全被它骗过，
+// 点击后"投递成功"却无人响应。
+const makeResWithClose = () => {
+  let resolve
+  const done = new Promise((r) => { resolve = r })
+  const res = {
+    code: 0, body: '', onClose: null,
+    on(ev, fn) { if (ev === 'close') res.onClose = fn; return res },
+    writeHead(c) { res.code = c; return res },
+    end(b) { res.body = String(b ?? ''); resolve(res); return res },
+  }
+  return { res, done }
+}
+const NO_PENDING = 999999999999999 // 大于一切 seq（Date.now() 基数）：挂起等待
+// 对照组：等待者在 → 投递回执 delivered=1
+const h4c = makeRes()
+void Promise.resolve(waitHandler({ url: '/turn-notify/focus-wait?client=t4c&since=' + NO_PENDING }, h4c.res))
+await sleep(80)
+const dCtrl = await postJson(postHandler, { sessionId: 'sim-h4-control' })
+assert.equal(JSON.parse(dCtrl.body).delivered, 1, 'H4 对照：挂起的页面长轮询应被唤醒（delivered=1）')
+// 实验组：客户端已断开 → 等待者立即摘除，投递回执如实报 delivered=0
+const h4 = makeResWithClose()
+void Promise.resolve(waitHandler({ url: '/turn-notify/focus-wait?client=t4d&since=' + NO_PENDING }, h4.res))
+await sleep(80)
+h4.res.onClose() // 模拟连接被掐断（http ServerResponse 的 close 事件）
+const dGone = await postJson(postHandler, { sessionId: 'sim-h4-gone' })
+assert.equal(JSON.parse(dGone.body).delivered, 0, 'H4 客户端已断开：等待者必须立即摘除（不得报 delivered=1）')
+await sleep(400) // > pollHoldMs(300ms)：被摘除的等待者不得再往死连接写响应
+assert.equal(h4.res.code, 0, 'H4 断开的等待者：挂起定时器应随摘除一并清除')
+console.log('DEAD-WAITER-OK：客户端断开即摘除等待者')
+
+// H5: 同会话 3s 内重复投递只唤醒、不重复入队（置前脚本的补投确认不得造成重复切换）
+const d1 = await postJson(postHandler, { sessionId: 'sim-dedupe' })
+const d2 = await postJson(postHandler, { sessionId: 'sim-dedupe' })
+assert.equal(JSON.parse(d1.body).delivered, 0, 'H5 无页面在线时 delivered=0（条目留队，等页面恢复后取走）')
+assert.equal(JSON.parse(d2.body).delivered, 0, 'H5 同上')
+const h5 = makeRes()
+void Promise.resolve(waitHandler({ url: '/turn-notify/focus-wait?client=t5&since=0' }, h5.res))
+const h5r = await Promise.race([h5.done, sleep(2000).then(() => null)])
+assert.ok(h5r !== null && h5r.code === 200, 'H5 since=0 应立即带回队列全部条目')
+assert.equal(JSON.parse(h5r.body).entries.filter((e) => e.sessionId === 'sim-dedupe').length, 1, 'H5 3s 内同会话重复投递只入队 1 条')
+console.log('FOCUS-DEDUPE-OK：重复投递不重复入队')
 console.log('--- F: 恢复会话标题读穿（服务折叠兜底）---')
 const agent2 = { session: { id: 'sim-session-2', header: {} } }
 const sess2 = agent2.session
@@ -252,4 +296,103 @@ assert.equal(lines[0], 'NOTIFY|Q|Goal 抑制测试|新问|请帮我调研 goal �
 assert.equal(lines[1], 'NOTIFY|[sim-session-1] Goal 抑制测试|问：请帮我调研 goal 通知的抑制行为，这是仿真提问|sim-session-1', 'A/D 轮次结束通知（模板渲染与内容）')
 assert.equal(lines[4], 'NOTIFY|Q|Folded:sim-session-2|新问|第二个会话提问|sim-session-2', 'F 提问通知标题来自服务折叠（恢复会话）')
 assert.equal(lines[5], 'NOTIFY|[sim-session-2] Folded:sim-session-2|问：第二个会话提问|sim-session-2', 'F 轮次结束通知标题来自服务折叠')
+console.log('--- U: 用户主动停止不通知（skipUserStops，默认开）---')
+// agent-loop 在置 idle 前同步追加 turn/end（session/event 是 @mode emit）：
+// 用户点停止 = aborted/user；随父会话一并终止 = aborted/parent；
+// 完成 = completed；钩子中断等非用户主动 = aborted/hook、blocked、error…
+const agent3 = { session: { id: 'sim-session-3', header: {} } }
+const sess3 = agent3.session
+const countNotify = () => readFileSync(OUT, 'utf8').trim().split('\n').filter(Boolean).length
+const emitEnd3 = (kind, cause) => ctx.emit('session/event', sess3, {
+  type: 'turn/end',
+  data: { turn: 1, reason: cause === undefined ? { kind } : { kind, reason: { kind: cause } } },
+})
+const beforeU = countNotify()
+ctx.emit('agent/status', { agent: agent3, status: 'running' })
+emitEnd3('aborted', 'user')
+ctx.emit('agent/status', { agent: agent3, status: 'idle' })
+await sleep(250)
+assert.equal(countNotify(), beforeU, 'U1 用户点停止的轮次结束不得通知')
+ctx.emit('agent/status', { agent: agent3, status: 'running' })
+emitEnd3('aborted', 'parent')
+ctx.emit('agent/status', { agent: agent3, status: 'idle' })
+await sleep(250)
+assert.equal(countNotify(), beforeU, 'U2 随父会话一并终止的轮次结束不得通知')
+ctx.emit('agent/status', { agent: agent3, status: 'idle' })
+await sleep(250)
+assert.equal(countNotify(), beforeU, 'U3 同一空闲期再次进入决策点也不得补响')
+ctx.emit('agent/status', { agent: agent3, status: 'running' })
+emitEnd3('completed')
+ctx.emit('agent/status', { agent: agent3, status: 'idle' })
+await sleep(250)
+assert.equal(countNotify(), beforeU + 1, 'U4 停止后重新提问并正常跑完 → 照常通知')
+ctx.emit('agent/status', { agent: agent3, status: 'running' })
+emitEnd3('aborted', 'hook')
+ctx.emit('agent/status', { agent: agent3, status: 'idle' })
+await sleep(250)
+assert.equal(countNotify(), beforeU + 2, 'U5 钩子中断不是用户主动停止 → 照常通知')
+// U6：goal 静默窗口到点走 notifyNow（通知唯一出口）——同样跳过
+ctx.emit('goal/changed', { agent: agent3, change: { operation: 'edit', goal: { phase: 'active', activation: 'armed', roundsStarted: 0, maxGoalRounds: 3 } } })
+ctx.emit('agent/status', { agent: agent3, status: 'running' })
+emitEnd3('aborted', 'user')
+ctx.emit('agent/status', { agent: agent3, status: 'idle' }) // → 进 goalQuietMs=800ms 静默窗口
+await sleep(1300)
+assert.equal(countNotify(), beforeU + 2, 'U6 goal 兜底窗口耗尽也不得通知（用户终止）')
+ctx.emit('goal/changed', { agent: agent3, change: { operation: 'complete', goal: { phase: 'complete', activation: 'disarmed', roundsStarted: 1, maxGoalRounds: 3 } } })
+console.log('USER-STOP-SKIP-OK：user/parent 终止不通知；completed/hook 照常；goal 窗口同样跳过')
+
+// U7：关掉 skipUserStops → 旧行为（终止也通知）
+const OUT2 = join(tmpdir(), 'dsh-turn-notify-sim2.out')
+writeFileSync(OUT2, '')
+const ctx2 = new Context()
+ctx2.plugin(plugin, { ...config, command: 'echo "NOTIFY|{title}|{sessionId}" >> ' + OUT2, skipUserStops: false })
+await sleep(150)
+const agent5 = { session: { id: 'sim-session-5', header: {} } }
+ctx2.emit('agent/status', { agent: agent5, status: 'running' })
+ctx2.emit('session/event', agent5.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted', reason: { kind: 'user' } } } })
+ctx2.emit('agent/status', { agent: agent5, status: 'idle' })
+await sleep(250)
+assert.equal(readFileSync(OUT2, 'utf8').trim().split('\n').filter(Boolean).length, 1, 'U7 skipUserStops=false 时用户终止照常通知（旧行为）')
+console.log('USER-STOP-OPT-OUT-OK')
+
+console.log('--- N: 桌面原生通知条目有时效（ack 超时后平台通道已兜底，迟到的重放 = 重复弹窗）---')
+const routes3 = new Map()
+const ctx3 = new Context()
+ctx3.provide('webServer', { register: (route) => { routes3.set(route.path, route.handler); return () => routes3.delete(route.path) } })
+ctx3.plugin(plugin, { ...config, notifySend: true, sound: false, command: '', desktopNotify: 'auto', desktopNotifyAckMs: 0 })
+await sleep(150)
+const wait3 = routes3.get('/turn-notify/focus-wait')
+assert.ok(typeof wait3 === 'function', 'N: 聚焦通道应已注册')
+const agentFor = (id) => { const a = { session: { id, header: {} } }; ctx3.emit('agent/status', { agent: a, status: 'running' }); return a }
+const endIdle = (a) => {
+  ctx3.emit('session/event', a.session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  ctx3.emit('agent/status', { agent: a, status: 'idle' })
+}
+const desktopPresence = async (tag) => {
+  // 桌面页面刚轮询过（presence 新鲜）但长轮询已被掐断：桌面在场、无等待者
+  const g = makeResWithClose()
+  void Promise.resolve(wait3({ url: '/turn-notify/focus-wait?client=desktop:' + tag + '&since=' + NO_PENDING }, g.res))
+  await sleep(60)
+  g.res.onClose()
+}
+await desktopPresence('n1')
+endIdle(agentFor('sim-n-stale')) // → desktop 通知条目入队；ack 0ms 即超时 → 平台通道兜底已发
+await sleep(700) // > 条目时效（desktopNotifyAckMs + 500ms）
+const late = makeRes()
+void Promise.resolve(wait3({ url: '/turn-notify/focus-wait?client=desktop:n2&since=0' }, late.res))
+const lateRes = await Promise.race([late.done, sleep(3000).then(() => null)])
+assert.ok(lateRes !== null && lateRes.code === 200, 'N: 过期条目不投递 → 挂起到期后空返回')
+assert.equal(JSON.parse(lateRes.body).entries.filter((e) => e.kind === 'notify').length, 0, 'N: 过期的 desktop 通知条目不得重放（平台通道已兜底，重放即重复弹窗）')
+// 对照：新鲜条目照常投递（同一请求里只带新条目）
+await desktopPresence('n3')
+endIdle(agentFor('sim-n-fresh'))
+const fresh = makeRes()
+void Promise.resolve(wait3({ url: '/turn-notify/focus-wait?client=desktop:n4&since=0' }, fresh.res))
+const freshRes = await Promise.race([fresh.done, sleep(3000).then(() => null)])
+assert.ok(freshRes !== null && freshRes.code === 200, 'N: 新鲜条目应立即返回')
+const freshNotify = JSON.parse(freshRes.body).entries.filter((e) => e.kind === 'notify')
+assert.equal(freshNotify.length, 1, 'N: 恰好 1 条新鲜的 desktop 通知条目')
+assert.equal(freshNotify[0].sessionId, 'sim-n-fresh', 'N: 投递的是新条目（过期的旧条目已被滤掉）')
+console.log('NOTIFY-ENTRY-TTL-OK：过期通知条目不重放')
+
 console.log('ALL-PASS')

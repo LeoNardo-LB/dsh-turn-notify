@@ -190,7 +190,24 @@ WinRT 类型加载——即解码/解析/转义全部正确，**仅 toast 的最
 - **置前**：`dsh://open` 的单实例转发在 Windows 前台锁下拿不到焦点，宿主收到
   `/turn-notify/clicked` 时改跑 `lib/focus-raise.ps1`（ALT 技巧 + `SetForegroundWindow`）；
   脚本缺失才回退协议激活。同一脚本也供 `dshfocus://` 协议复用（可选）。
-
+- **点击只置前、不跳会话的根因（0.2.2-dev.20 修复）**：`focus-raise.ps1` 曾用
+  `curl.exe -d $body` 发 JSON——PowerShell 给原生命令拼命令行时不转义参数里的
+  双引号，服务端收到的是 `{sessionId:…}`（非法 JSON），聚焦条目被静默丢弃；
+  脚本又无条件记 `focus posted`，日志上看不出失败。现改为请求体写入临时文件、
+  `--data-binary @file` 原样发送，并读取服务端回执 `{delivered}`。
+- **投递回执与补投**：`POST /turn-notify/focus` 回 `{ok, delivered}`（delivered =
+  被唤醒的页面长轮询个数）。窗口收在托盘/被完全遮挡时桌面页面的长轮询是断开
+  的（delivered=0，条目留队）——脚本拉起窗口后再补投几次直到 delivered>0
+  （服务端对 3s 内同会话的重复投递只唤醒、不重复入队）。
+- **页面唤醒重踢**：桌面窗口转后台后 Chromium 会掐断页面的长轮询，且续接代码
+  不再执行；客户端在页面重新可见/获得焦点/`pageshow`/`online` 时立即补一轮
+  长轮询（轮询代际保证不会续出并行轮询链）。
+- **幽灵等待者**：客户端断开（连接被掐）即摘除长轮询等待者，在线判定
+  （balloon 复用、`open`/`delivered`、桌面通知直投）不再被死连接骗过；
+  桌面原生通知条目带时效，ack 超时后页面恢复也不再重放（否则重复弹窗）。
+- **诊断日志**：`%TEMP%\dsh-turn-notify.log`（`diagLog`，默认开，上限 256KB）
+  记录页面长轮询在线/离线、每次 focus 投递的唤醒数、通知/跳过决策——桌面宿主
+  的 stdout 不落盘，排查"点击不跳转/该响没响"看它。
 ## 噪音过滤
 
 - rootOnly（默认开）：只通知根会话（判据 `origin !== 'subagent'`，
@@ -202,7 +219,11 @@ WinRT 类型加载——即解码/解析/转义全部正确，**仅 toast 的最
   置 false 恢复"每次 idle 都通知"。
 - goalQuietMs（默认 3000）：续跑判定兜底窗口。
 - minRunMs（默认 0）：运行不足该毫秒数的轮次跳过。
-
+- skipUserStops（默认开）：用户点停止按钮终止的轮次不响——"被我自己打断的
+  回复"没有提醒价值。判据是 `turn/end` 事件的 `reason.kind === 'aborted'` 且
+  `reason.reason.kind` 为 `user`（点停止）或 `parent`（随父会话一并终止）；
+  agent 出错、钩子中断（hook）等非用户主动的结束照常通知。置 false 恢复
+  "每次 idle 都通知"。
 ## 配置
 
 三层覆盖（后者胜）：Schema 默认值 → profile 组合层（bundle patch 行 /
@@ -220,6 +241,8 @@ turn-notify:
   inlineIcon: false          # true=正文左侧再放 48×48 大图标
   desktopNotify: auto        # auto=桌面在场走 webview 原生通知（默认）；off=恒平台通道
   desktopNotifyAckMs: 1500   # 原生投递的展示 ack 超时，超时平台通道兜底
+  skipUserStops: true        # 用户主动停止的轮次结束不通知（默认开）
+  diagLog: true              # 诊断日志 %TEMP%\dsh-turn-notify.log（默认开）
 ```
 
 ## 宿主兼容矩阵
@@ -275,8 +298,11 @@ dev/beta 同号）。所有升版经 `scripts/version.sh dev|beta|stable` 完成
   空返回后立即续接）。点击 → 服务端入队 → 挂起请求**立即**返回
   `{entries:[{seq,sessionId}]}` → 页面 `sessions.open` 切换会话。
   该轮询同时就是 presence：到达即记为“页面已开”。
-- **POST `/turn-notify/focus`**：深链落地页广播聚焦（让其它已开标签页
-  同步切换）。
+- **POST `/turn-notify/focus`**：投递聚焦条目，响应 `{ok, delivered}`——
+  `delivered` 是被本次投递唤醒的页面长轮询个数（0 = 页面当前不在线：条目
+  留在队列里，等页面恢复后的首轮长轮询取走，保留 60s）。调用方：深链落地页
+  广播、Windows 的 `focus-raise.ps1`（据回执补投）。同一会话 3s 内重复投递
+  只唤醒、不重复入队。
 - **POST `/turn-notify/click`**：balloon 点击回调入口（Windows）——
   入队聚焦 + 响应 `{open}`：页面在线 `false`（已开页面原地切换，
   零新标签页）；离线 `true`（回调进程 Start-Process 深链开浏览器）。

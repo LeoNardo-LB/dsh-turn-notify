@@ -54,14 +54,44 @@ function Resolve-Target($u) {
   return $q
 }
 
+# 投递聚焦条目。回执 {"delivered":N} = 被唤醒的页面长轮询个数：0 = 页面当前
+# 不在线（桌面窗口收在托盘/被完全遮挡时，页面的长轮询是断开的——条目留在
+# 队列里，等窗口恢复可见后页面补发的首轮轮询取走）；-1 = 宿主不可达。
+function Send-Focus {
+  # 请求体必须经临时文件原样发送：PowerShell 给原生命令拼命令行时不转义参数里的
+  # 双引号，`curl.exe -d $json` 到达服务端已成 {sessionId:…}（非法 JSON）——聚焦
+  # 条目被静默丢弃，表现即"点了通知只置前窗口、不跳转会话"。
+  try {
+    if ($null -ne (Get-Command curl.exe -ErrorAction SilentlyContinue)) {
+      $tmp = [IO.Path]::GetTempFileName()
+      try {
+        [IO.File]::WriteAllText($tmp, $script:focusBody)
+        $r = [string](& curl.exe -s --max-time 3 -X POST -H 'content-type: application/json' --data-binary ('@' + $tmp) $script:focusUrl)
+      } finally {
+        Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+      }
+      if ($r -match '"delivered"\s*:\s*(\d+)') { return [int]$Matches[1] }
+      # 旧版宿主回 204 空体（无回执）：条目已入队，按已投递处理，不做无谓补投
+      if ([string]::IsNullOrWhiteSpace($r)) { return 1 }
+      return -1
+    }
+    $resp = Invoke-RestMethod -Method Post -Uri $script:focusUrl -ContentType 'application/json' -Body $script:focusBody -TimeoutSec 3
+    return [int]$resp.delivered
+  } catch { }
+  return -1
+}
+$script:focusUrl = ''
+$script:focusBody = ''
+$script:delivered = -1
 try {
   $q = Resolve-Target $Url
   $port = [string]$q['port']
   $session = [string]$q['session']
   if ($port -match '^[0-9]{1,5}$' -and $session -match '^[A-Za-z0-9_-]{1,80}$') {
-    $body = '{"sessionId":"' + $session + '"}'
-    & curl.exe -s -o NUL --max-time 3 -X POST -H 'content-type: application/json' -d $body ('http://127.0.0.1:' + $port + '/turn-notify/focus') | Out-Null
-    Write-Probe 'focus posted'
+    $script:focusUrl = 'http://127.0.0.1:' + $port + '/turn-notify/focus'
+    $script:focusBody = '{"sessionId":"' + $session + '"}'
+    $script:delivered = Send-Focus
+    Write-Probe ('focus posted delivered=' + $script:delivered)
   }
 } catch { }
 
@@ -155,3 +185,15 @@ for ($i = 0; $i -lt 30; $i++) {
   if ([DshRaise]::GetForegroundWindow() -eq $hwnd) { $ok = $true; break }
 }
 Write-Probe ('raised ok=' + $ok + ' responds=' + [DshRaise]::Responds($hwnd) + ' fg=[' + [DshRaise]::Title([DshRaise]::GetForegroundWindow()) + ']')
+
+# 3) 投递确认：窗口拉起前页面不在线（delivered=0）时，窗口恢复可见后页面会
+#    立即补一轮长轮询取走留队条目；这里再补投几次直到有页面被唤醒（服务端
+#    对 3s 内同会话的重复投递只唤醒、不重复入队），超时则留证便于排查。
+if ($script:focusUrl -ne '' -and $script:delivered -le 0) {
+  for ($i = 0; $i -lt 10; $i++) {
+    Start-Sleep -Milliseconds 250
+    $d = Send-Focus
+    if ($d -gt 0) { $script:delivered = $d; break }
+  }
+  Write-Probe ('focus re-post delivered=' + $script:delivered)
+}

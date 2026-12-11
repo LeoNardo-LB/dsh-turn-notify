@@ -105,8 +105,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { execFile, execFileSync, spawn } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import Schema from '@deepseek-ai/schemastery'
@@ -160,6 +161,8 @@ export interface Config {
   bodyTemplate: string
   rootOnly: boolean
   skipGoalRounds: boolean
+  /** 用户主动停止（或随父会话一并终止）的轮次结束不通知。 */
+  skipUserStops: boolean
   goalQuietMs: number
   waitForSubagents: boolean
   subagentQuietMs: number
@@ -173,6 +176,8 @@ export interface Config {
   /** 是否额外在正文左侧放 48×48 图标（appLogoOverride）。 */
   inlineIcon: boolean
   minRunMs: number
+  /** 聚焦通道与通知决策的诊断日志（%TEMP%\dsh-turn-notify.log）。 */
+  diagLog: boolean
 }
 
 export const Config: Schema<Config> = Schema.object({
@@ -225,6 +230,7 @@ export const Config: Schema<Config> = Schema.object({
   bodyTemplate: Schema.string().default('{reply}').description('通知正文模板，占位符 {title} {question} {reply} {sessionId}；默认 = 本轮 DSH 回复的前 replyChars 字'),
   rootOnly: Schema.boolean().default(true).description('只通知根会话（跳过子代理/后台任务）'),
   skipGoalRounds: Schema.boolean().default(true).description('goal 自动续跑的轮次结束不通知；goal 完结/暂停/受阻、真正停下等用户输入时才响'),
+  skipUserStops: Schema.boolean().default(true).description('用户主动停止（点停止按钮）或随父会话一并终止的轮次结束不通知；agent 出错、被钩子中断等非用户主动的结束仍照常通知'),
   goalQuietMs: Schema.number().default(3000).description('goal 看似会续跑时的兜底等待窗口：期间重新 running 则取消通知，耗尽仍空闲则照常通知'),
   waitForSubagents: Schema.boolean().default(true).description('与 dsh web 会话列表状态对齐：会话树内仍有 subagent 运行时不通知，全部结束才通知（后台长跑任务期间持续静默；子代理中途销毁同样计入静默）'),
   subagentQuietMs: Schema.number().default(500).description('子代理已创建但状态未观测到时的竞态兜底窗口（毫秒）：窗口内转 running 则继续等待，耗尽仍无动静则照常通知（只会迟到不会丢）'),
@@ -235,6 +241,7 @@ export const Config: Schema<Config> = Schema.object({
   windowsAumidIcon: Schema.boolean().default(true).description('启动时注册 HKCU\\Software\\Classes\\AppUserModelId（DisplayName + IconUri），让 toast 顶部应用名左侧显示 DSH 小图标；关掉则不写注册表'),
   inlineIcon: Schema.boolean().default(false).description('是否额外在正文左侧放 48×48 的 DSH 图标（appLogoOverride）。默认关：只用归属区小图标，正文通栏'),
   minRunMs: Schema.number().default(0).description('运行不足该毫秒数的轮次不通知'),
+  diagLog: Schema.boolean().default(true).description('诊断日志：页面长轮询在线/离线、点击投递结果、通知/跳过决策写入 %TEMP%\\dsh-turn-notify.log（滚动上限 256KB）；排查“点击通知不跳转/该响没响/不该响却响”时看它'),
 })
 
 /**
@@ -861,6 +868,25 @@ export function apply(ctx: Context, config: Config) {
   }
 
   /**
+   * 诊断日志（%TEMP%\dsh-turn-notify.log，滚动上限 256KB）：桌面宿主的 stdout
+   * 不落盘，聚焦通道（页面长轮询在线/离线、点击投递结果）与通知决策在桌面
+   * 上无从查证——这里落一份精简记录。只记会话 ID 与决策，不记标题/正文；
+   * 任何失败都吞掉，诊断永不影响主流程。
+   */
+  const DIAG_LOG_PATH = join(tmpdir(), 'dsh-turn-notify.log')
+  const DIAG_LOG_MAX_BYTES = 256 * 1024
+  const diag = (message: string): void => {
+    if (!config.diagLog) return
+    try {
+      appendFileSync(DIAG_LOG_PATH, new Date().toISOString() + ' [v' + PKG_VERSION + '] ' + message + '\n')
+      if (statSync(DIAG_LOG_PATH).size > DIAG_LOG_MAX_BYTES) {
+        const text = readFileSync(DIAG_LOG_PATH, 'utf8')
+        writeFileSync(DIAG_LOG_PATH, text.slice(Math.max(0, text.length - DIAG_LOG_MAX_BYTES / 2)))
+      }
+    } catch { /* 诊断日志写不了就算了 */ }
+  }
+
+  /**
    * 聚焦通道（经 webServer 服务注册，web 客户端插件消费）：
    *   GET  /turn-notify/focus-wait?client=<id>&since=<seq> —— 长轮询。有
    *        未消费点击立即返回；否则挂起至多 pollHoldMs 后空返回。每次
@@ -871,7 +897,7 @@ export function apply(ctx: Context, config: Config) {
    *        轮询页面（其它已开标签页同步切换）。
    */
   interface FocusEntry { seq: number; sessionId: string; ts: number; kind?: 'notify'; title?: string; body?: string; silent?: boolean }
-  interface FocusWaiter { since: number; desktop: boolean; respond: (entries: FocusEntry[]) => void }
+  interface FocusWaiter { since: number; desktop: boolean; client: string; respond: (entries: FocusEntry[]) => void }
   const focusQueue: FocusEntry[] = []
   const focusWaiters = new Set<FocusWaiter>()
   const presenceSeen = new Map<string, { ts: number; desktop: boolean }>()
@@ -882,6 +908,10 @@ export function apply(ctx: Context, config: Config) {
   const pollHoldMs = Math.max(500, Math.min(10_000, Math.floor(config.presenceTimeoutMs / 2)))
   const FOCUS_TTL_MS = 60_000
   const FOCUS_QUEUE_MAX = 32
+  /** 同一会话在该窗口内的重复投递（置前脚本的确认重试）只唤醒、不重复入队。 */
+  const FOCUS_DEDUPE_MS = 3000
+  /** 上一次记录到诊断日志的挂起长轮询数（0 ↔ n 的边沿才记一行）。 */
+  let waitersLogged = 0
 
   const trimFocusQueue = (): void => {
     const now = Date.now()
@@ -890,12 +920,38 @@ export function apply(ctx: Context, config: Config) {
     }
   }
 
-  const enqueueFocus = (sessionId: string): void => {
-    trimFocusQueue()
-    focusQueue.push({ seq: ++focusSeq, sessionId, ts: Date.now() })
+  /**
+   * 条目是否还可投递给某个 since 进度：桌面原生通知条目有时效——ack 超时
+   * 后平台通道已经兜底发过，页面从后台恢复后再重放就是迟到的重复弹窗。
+   */
+  const deliverableTo = (since: number): FocusEntry[] => {
+    const now = Date.now()
+    return focusQueue.filter(e => e.seq > since && (e.kind !== 'notify' || now - e.ts <= config.desktopNotifyAckMs + 500))
+  }
+
+  const noteWaiters = (why: string): void => {
+    const n = focusWaiters.size
+    if (n === 0 && waitersLogged > 0) diag('页面离线：已无挂起长轮询（' + why + '）')
+    else if (n > 0 && waitersLogged === 0) diag('页面在线：挂起长轮询 ' + n + ' 个（' + why + '）')
+    waitersLogged = n
+  }
+
+  /** 唤醒全部挂起长轮询；返回被唤醒的个数（点击链路据此确认送达）。 */
+  const wakeWaiters = (): number => {
     const waiters = [...focusWaiters]
     focusWaiters.clear()
-    for (const w of waiters) w.respond(focusQueue.filter(e => e.seq > w.since))
+    noteWaiters('唤醒')
+    for (const w of waiters) w.respond(deliverableTo(w.since))
+    return waiters.length
+  }
+
+  const enqueueFocus = (sessionId: string): number => {
+    trimFocusQueue()
+    const last = focusQueue[focusQueue.length - 1]
+    if (last === undefined || last.kind === 'notify' || last.sessionId !== sessionId || Date.now() - last.ts > FOCUS_DEDUPE_MS) {
+      focusQueue.push({ seq: ++focusSeq, sessionId, ts: Date.now() })
+    }
+    return wakeWaiters()
   }
 
   /**
@@ -913,12 +969,12 @@ export function apply(ctx: Context, config: Config) {
     trimFocusQueue()
     const seq = ++focusSeq
     focusQueue.push({ seq, sessionId, ts: Date.now(), kind: 'notify', title, body, silent })
-    const waiters = [...focusWaiters]
-    focusWaiters.clear()
-    for (const w of waiters) w.respond(focusQueue.filter(e => e.seq > w.since))
+    diag('desktop 原生通知投递 seq=' + seq + ' session=' + sessionId)
+    wakeWaiters()
     const timer = setTimeout(() => {
       pendingNotifyAcks.delete(seq)
       log('desktop 通知 ack 超时 → 平台通道兜底', 'session=' + sessionId)
+      diag('desktop 原生通知 ack 超时 → 平台通道兜底 seq=' + seq + ' session=' + sessionId)
       fallback()
     }, config.desktopNotifyAckMs)
     if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
@@ -994,7 +1050,10 @@ export function apply(ctx: Context, config: Config) {
         const desktop = isDesktopClient(client, ua)
         if (client.length > 0) presenceSeen.set(client, { ts: Date.now(), desktop })
         trimFocusQueue()
+        let ended = false
         const respond = (entries: FocusEntry[]): void => {
+          if (ended) return
+          ended = true
           try {
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
             res.end(JSON.stringify({ entries: entries.map(e => e.kind === 'notify'
@@ -1002,13 +1061,14 @@ export function apply(ctx: Context, config: Config) {
               : { seq: e.seq, sessionId: e.sessionId }) }))
           } catch { /* 客户端已断开：挂起响应作废 */ }
         }
-        const pending = focusQueue.filter(e => e.seq > since)
+        const pending = deliverableTo(since)
         if (pending.length > 0) {
           respond(pending)
           return
         }
         const timer = setTimeout(() => {
           focusWaiters.delete(waiter)
+          noteWaiters('挂起到期')
           waiter.respond([])
         }, pollHoldMs)
         if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
@@ -1017,12 +1077,26 @@ export function apply(ctx: Context, config: Config) {
         const waiter: FocusWaiter = {
           since,
           desktop,
+          client,
           respond: (entries) => {
             clearTimeout(timer)
             respond(entries)
           },
         }
         focusWaiters.add(waiter)
+        noteWaiters('页面到达 client=' + (client === '' ? '(匿名)' : client))
+        // 客户端断开要立即摘除等待者：桌面窗口转入后台后 Chromium 会掐掉
+        // 页面的长轮询请求，不摘除就成了“幽灵等待者”——在线判定（balloon
+        // 复用/点击 open 标志/桌面通知直投）全部被它骗过，点击后无人响应。
+        const resLike = res as unknown as { on?: (ev: string, fn: () => void) => unknown }
+        if (typeof resLike?.on === 'function') {
+          resLike.on('close', () => {
+            if (ended) return
+            ended = true
+            clearTimeout(timer)
+            if (focusWaiters.delete(waiter)) noteWaiters('client=' + (client === '' ? '(匿名)' : client) + ' 断开')
+          })
+        }
       },
     })
     const disposePost = wsCtx.webServer.register({
@@ -1032,12 +1106,17 @@ export function apply(ctx: Context, config: Config) {
         const chunks: Buffer[] = []
         const r = req as { on?: (ev: string, fn: (d?: Buffer) => void) => unknown }
         const finish = (sessionId: string): void => {
+          let delivered = 0
           if (sessionId.length > 0 && sessionId.length <= 256) {
-            log('focus 广播 →', sessionId)
-            enqueueFocus(sessionId)
+            delivered = enqueueFocus(sessionId)
+            log('focus 广播 →', sessionId, 'delivered=' + delivered)
+            diag('focus 投递 session=' + sessionId + ' 唤醒=' + delivered)
           }
           try {
-            res.writeHead(204).end()
+            // 投递回执：delivered = 被唤醒的页面长轮询个数（0 = 页面当前不在线，
+            // 条目留在队列里等页面上线后的首轮轮询）——置前脚本据此补投/留证
+            res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+            res.end(JSON.stringify({ ok: true, delivered }))
           } catch { /* 客户端已断开 */ }
         }
         if (typeof r.on !== 'function') {
@@ -1076,6 +1155,7 @@ export function apply(ctx: Context, config: Config) {
           const open = !valid || focusWaiters.size === 0
           if (valid) {
             log('balloon click →', sessionId, 'open=' + open, 'waiters=' + focusWaiters.size)
+            diag('balloon 点击 session=' + sessionId + ' open=' + open)
             enqueueFocus(sessionId)
           }
           try {
@@ -1519,6 +1599,14 @@ export function apply(ctx: Context, config: Config) {
   /** 每个 agent 的 running 起始时刻，用于 minRunMs 过滤。 */
   const runningSince = new Map<string, number>()
 
+  /**
+   * 每个会话最近一次 turn/end 的结束原因（live 追踪；转 running 即清除）。
+   * agent-loop 在置 idle 之前同步追加 turn/end（session/event 是 @mode emit），
+   * 所以 idle 决策时它总是先到。用户主动停止 =
+   * {kind:'aborted', reason:{kind:'user'}}；随父会话一并终止 = reason.kind 'parent'。
+   */
+  const lastTurnEnd = new Map<string, { kind: string; cause: string }>()
+
   const cancelQuiet = (sessionId: string): void => {
     const t = pendingQuiet.get(sessionId)
     if (t !== undefined) {
@@ -1666,6 +1754,14 @@ export function apply(ctx: Context, config: Config) {
     cancelQuiet(sessionId)
     cancelSubagentQuiet(sessionId)
     waitingQuiesce.delete(sessionId)
+    // 用户自己按的停止（或随父会话一并终止）：这一轮没有"回复完毕"可提醒。
+    // 记录保留到下次 running——同一空闲期内再次进入决策点也不补响。
+    const end = lastTurnEnd.get(sessionId)
+    if (config.skipUserStops && end !== undefined && end.kind === 'aborted' && (end.cause === 'user' || end.cause === 'parent')) {
+      log('agent idle → 用户主动终止，不通知', 'session=' + sessionId, 'cause=' + end.cause)
+      diag('跳过通知（用户终止 cause=' + end.cause + '） session=' + sessionId)
+      return
+    }
     const s = info.get(sessionId)
     const rawTitle = resolveTitle(s?.session, sessionId) ?? config.fallbackTitle
     const question =
@@ -1686,6 +1782,7 @@ export function apply(ctx: Context, config: Config) {
     const finalVars = { title, question: body, sessionId }
 
     log('agent idle → 通知', 'title=' + title, 'question=' + body, 'session=' + sessionId)
+    diag('通知 session=' + sessionId + ' end=' + (end === undefined ? '(未见 turn/end)' : end.kind + (end.cause === '' ? '' : '/' + end.cause)))
 
     deliverDesktopNotify(title, body, finalVars, '')
     if (config.sound && !windowsSystemAudioCovers('')) sendSound(finalVars)
@@ -1751,6 +1848,14 @@ export function apply(ctx: Context, config: Config) {
       if (typeof data.title === 'string' && data.title.length > 0) {
         getInfo(sessionId).title = data.title
       }
+    } else if (event.type === 'turn/end') {
+      // 轮次结束原因（skipUserStops 的判据）：kind = completed/aborted/blocked/
+      // error/…；aborted 时 reason.kind = user/parent/hook/disposed/legacy
+      const reason = (event.data as { reason?: { kind?: unknown; reason?: { kind?: unknown } } } | null)?.reason
+      lastTurnEnd.set(sessionId, {
+        kind: typeof reason?.kind === 'string' ? reason.kind : '',
+        cause: typeof reason?.reason?.kind === 'string' ? reason.reason.kind : '',
+      })
     } else if (event.type === 'assistant/message') {
       // 本轮最后一条 DSH 回复（latest-wins）：{reply} 用它。
       const data = event.data as { message?: { content?: unknown } }
@@ -1815,6 +1920,7 @@ export function apply(ctx: Context, config: Config) {
     goalWillContinue.delete(sessionId)
     info.delete(sessionId)
     runningSince.delete(sessionId)
+    lastTurnEnd.delete(sessionId)
     // 与 web 一致：subagent 会话销毁后列表行仍在（running 归 false、
     // 血缘保留——孙辈照旧向根记账，见 api-session-controller 的
     // durable-subagent status 变异），只清运行位；非 subagent（根/fork）
@@ -1843,6 +1949,7 @@ export function apply(ctx: Context, config: Config) {
       cancelQuiet(sessionId) // 续跑（或其他输入）到来，取消兜底通知
       cancelSubagentQuiet(sessionId)
       waitingQuiesce.delete(sessionId) // 新轮开始，上一轮的挂起通知作废
+      lastTurnEnd.delete(sessionId) // 新轮开始：上一轮的结束原因作废
       runningSessions.add(sessionId)
       runningSince.set(sessionId, Date.now())
       return
@@ -1871,8 +1978,9 @@ export function apply(ctx: Context, config: Config) {
     questionChars: config.questionChars, skipGoalRounds: config.skipGoalRounds,
     goalQuietMs: config.goalQuietMs, waitForSubagents: config.waitForSubagents,
     subagentQuietMs: config.subagentQuietMs, desktopNotify: config.desktopNotify,
-    desktopNotifyAckMs: config.desktopNotifyAckMs,
+    desktopNotifyAckMs: config.desktopNotifyAckMs, skipUserStops: config.skipUserStops,
   }))
+  diag('loaded; platform=' + (platform ?? 'unknown(' + process.platform + ')') + ' 日志=' + DIAG_LOG_PATH)
 
   ctx.effect(() => () => {
     for (const sessionId of pendingQuiet.keys()) cancelQuiet(sessionId)

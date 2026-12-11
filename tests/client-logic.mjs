@@ -19,11 +19,23 @@ const bundle = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 
 function loadBundle(env) {
   const disposers = []
   let mod = null
+  /** 最小事件目标：窗口/文档级唤醒事件（visibilitychange/focus/pageshow…）的注册与触发。 */
+  const mkTarget = () => {
+    const ls = new Map()
+    return {
+      addEventListener(ev, fn) { if (!ls.has(ev)) ls.set(ev, new Set()); ls.get(ev).add(fn) },
+      removeEventListener(ev, fn) { ls.get(ev)?.delete(fn) },
+      dispatch(ev) { for (const fn of [...(ls.get(ev) ?? [])]) fn() },
+      listenerCount(ev) { return (ls.get(ev) ?? new Set()).size },
+    }
+  }
   const window = {
     location: { hash: env.hash ?? '', pathname: '/', search: '', protocol: env.protocol ?? 'https:' },
     focus: env.windowFocus ?? (() => {}),
+    ...mkTarget(),
   }
   if (env.Notification !== undefined) window.Notification = env.Notification
+  const document = { title: 'DSH', visibilityState: env.visibilityState ?? 'visible', ...mkTarget() }
   const consoleLines = []
   const captureConsole = {
     log: (...a) => { consoleLines.push(a.map(String).join(' ')) },
@@ -38,7 +50,7 @@ function loadBundle(env) {
   const g = {
     window,
     history: { replaceState: env.replaceState ?? (() => {}) },
-    document: { title: 'DSH' },
+    document,
     fetch: realisticFetch,
     setTimeout, clearTimeout,
     BroadcastChannel: undefined,
@@ -62,10 +74,12 @@ function loadBundle(env) {
   }
   const ctx = {
     sessions,
-    effect(fn2) { disposers.push(fn2); return () => {} },
+    // cordis 语义：effect(execute) 立即执行 execute，并登记其返回的清理函数
+    // （旧夹具把工厂推进 disposers、dispose 时才调用工厂——清理函数从未执行）
+    effect(fn2) { const d = fn2(); if (typeof d === 'function') disposers.push(d); return () => {} },
   }
   mod.apply(ctx)
-  return { window, opened, consoleLines, dispose: () => { for (const d of disposers) d() } }
+  return { window, document, opened, consoleLines, dispose: () => { for (const d of disposers) d() } }
 }
 
 // ---- 1) 深链聚焦重试：列表 300ms 后才含目标会话 ----
@@ -267,6 +281,83 @@ console.log('--- 6) 浏览器跳过 notify 条目 ---')
   console.log('BROWSER-SKIP-NOTIFY-OK')
 }
 
+// ---- 7) 唤醒重踢：后台冻结卡住的轮询链，页面重新可见时立即另起一轮 ----
+// 实测（Electron 桌面壳）：窗口收进托盘后页面的长轮询被 Chromium 掐断且续接
+// 不再执行，窗口恢复可见也不会自己醒——服务端无等待者可唤醒，点击通知后
+// 条目入队却永远没人取（表现：只置前窗口、不跳转会话）。
+console.log('--- 7) 唤醒重踢（桌面窗口从托盘恢复） ---')
+{
+  const waits = []
+  const stall = new Promise(() => {}) // 永不返回：模拟被冻结页面卡住的在途请求
+  const { opened, dispose, document, window } = loadBundle({
+    hash: '',
+    protocol: 'dsh-app:',
+    isListed: () => true,
+    fetch: async (url) => {
+      if (!String(url).includes('focus-wait')) return { ok: true, json: async () => ({ entries: [] }) }
+      waits.push(String(url))
+      await sleep(20) // 模拟网络往返：空返回不至成热循环（真实服务端每次挂起 ~pollHoldMs）
+      // 第 1 轮正常空返回；第 2 轮卡死（页面转后台）；第 3 轮（唤醒后）带回点击条目
+      if (waits.length === 2) await stall
+      const entries = waits.length === 3 ? [{ seq: 99003, sessionId: 'sess-wake-1' }] : []
+      return { ok: true, json: async () => ({ entries }) }
+    },
+  })
+  await sleep(150)
+  assert.equal(waits.length, 2, '首轮返回后应零间隙续接第 2 轮长轮询')
+  // 页面仍 hidden 时的唤醒事件不踢（踢了也只会再卡住）
+  document.visibilityState = 'hidden'
+  document.dispatch('visibilitychange')
+  await sleep(50)
+  assert.equal(waits.length, 2, '页面仍 hidden 时不得另起轮询')
+  // 窗口恢复可见 → 立即另起一轮（在途第 2 轮已卡住超过 STALE_POLL_MS）
+  await sleep(1000)
+  document.visibilityState = 'visible'
+  document.dispatch('visibilitychange')
+  await sleep(200)
+  assert.ok(waits.length >= 3, '页面重新可见应立即补一轮长轮询（实际 ' + waits.length + ' 轮）')
+  assert.ok(opened.includes('sess-wake-1'), '补发的轮询应取回留队的点击条目并切到目标会话')
+  // 健康在途请求（刚发出不久）不被 focus 事件取代：请求速率不变——没有多出
+  // 并行轮询链（被取代的旧请求返回后直接退出，不再各自续接）
+  const rate = async () => { const a = waits.length; await sleep(300); return (waits.length - a) / 3 }
+  const before = await rate()
+  window.dispatch('focus')
+  window.dispatch('pageshow')
+  const after = await rate()
+  assert.ok(before > 0, '对照：轮询链应在持续续接（' + before + '/s）')
+  assert.ok(after <= before + 2, '健康在途的长轮询不得被唤醒事件取代出并行轮询链（' + before.toFixed(1) + '/s → ' + after.toFixed(1) + '/s）')
+  // 条目按 seq 去重：同一聚焦条目只消费一次
+  assert.equal(opened.filter((id) => id === 'sess-wake-1').length, 1, '同一聚焦条目只消费一次')
+  dispose()
+  console.log('WAKE-KICK-OK')
+}
+
+// ---- 8) 退避等待中的唤醒：页面恢复（pageshow/online）立即重试，不等 2s 退避 ----
+console.log('--- 8) 退避中的唤醒立即重试 ---')
+{
+  let calls = 0
+  const { dispose, window } = loadBundle({
+    hash: '',
+    isListed: () => true,
+    fetch: async () => { calls++; return { ok: false, json: async () => ({}) } },
+  })
+  await sleep(100) // 首轮失败 → 进入 POLL_ERROR_BACKOFF_MS=2000 退避
+  assert.equal(calls, 1, '退避期内不得自行重试')
+  window.dispatch('pageshow')
+  await sleep(100)
+  assert.equal(calls, 2, 'pageshow 应取消退避立即重试')
+  window.dispatch('online')
+  await sleep(100)
+  assert.equal(calls, 3, 'online 同样立即重试')
+  dispose()
+  const after = calls
+  window.dispatch('pageshow')
+  await sleep(100)
+  assert.equal(calls, after, '插件卸载后的唤醒事件不得再发请求')
+  console.log('BACKOFF-WAKE-OK')
+}
+
+console.log('CLIENT-ALL-PASS')
 console.log('ALL-PASS')
 // 测试环境显式退出：假 fetch 瞬回会让轮询的 0ms 重排链在断言后继续空转
 // （生产端服务端每次挂起 ~pollHoldMs，无此churn；浏览器页面亦无进程退出语义）

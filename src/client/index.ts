@@ -23,6 +23,10 @@
  *      见 ack 走平台通道兜底）；点击 = sessions.open 定位会话 + POST
  *      /turn-notify/clicked（宿主广播聚焦 + dsh://open 幂等置前桌面
  *      窗口）。浏览器页面（http/https）跳过 notify 条目，不双响。
+ *   5. 唤醒重踢：桌面窗口转后台（托盘/最小化/被完全遮挡）后 Chromium
+ *      会掐断页面的长轮询且续接代码不再执行，窗口恢复可见也不会自己
+ *      醒——页面重新可见/获得焦点时立即补一轮，服务端才有等待者可唤醒。
+ *      没有它，点击通知时条目入队后永远没人取：窗口被置前、会话不切换。
  *
  * @module dsh-turn-notify/client
  */
@@ -193,15 +197,31 @@ export function apply(ctx: ClientContext): void {
   const clientId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
     : Math.random().toString(36).slice(2)
-  const pollTimer: ReturnType<typeof setTimeout>[] = []
+  /**
+   * 轮询代际：每个在途请求持有一代，续接/重踢即换代——被取代的旧请求返回后
+   * 直接退出，不会各自再续接出第二条并行轮询链（条目按 seq 去重是第二道保险）。
+   */
+  let pollGen = 0
+  let pollStartedAt = 0
+  let pollAbort: AbortController | undefined
+  let backoff: ReturnType<typeof setTimeout> | undefined
+  /** 在途请求超过该时长即视为"可能已被后台冻结卡住"，唤醒事件到来时另起一轮。 */
+  const STALE_POLL_MS = 1000
   const poll = async (): Promise<void> => {
     if (stopped) return
+    const gen = ++pollGen
+    pollStartedAt = Date.now()
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+    pollAbort?.abort()
+    pollAbort = controller
     let ok = false
     try {
-      const res = await fetch('/turn-notify/focus-wait?client=' + clientKind + clientId + '&since=' + lastSeq)
+      const res = await fetch('/turn-notify/focus-wait?client=' + clientKind + clientId + '&since=' + lastSeq, { signal: controller?.signal })
+      if (gen !== pollGen || stopped) return
       if (res.ok) {
         ok = true
         const data = await res.json().catch(() => null) as { entries?: { seq?: unknown; sessionId?: unknown; kind?: unknown; title?: unknown; body?: unknown; silent?: unknown }[] } | null
+        if (gen !== pollGen) return
         if (data !== null && Array.isArray(data.entries)) {
           for (const e of data.entries) {
             // 去重守卫：只消费比本地进度新的条目（服务端已按 since 过滤，
@@ -219,9 +239,9 @@ export function apply(ctx: ClientContext): void {
         }
       }
     } catch {
-      /* 连接中断/服务重启：退避后重试 */
+      /* 连接中断/服务重启/被新一轮轮询取代：退避后重试 */
     }
-    if (stopped) return
+    if (stopped || gen !== pollGen) return
     // 成功续接不经过 setTimeout：Chrome 对后台标签页的 timer 有钳制
     // （普通 1s、后台 5 分钟后密集钳制至 1 次/分钟）——点击条目若在轮询
     // 间隙入队，要等被钳制的 timer 才能取到，迟到最多一分钟（dsh 页在后
@@ -231,13 +251,46 @@ export function apply(ctx: ClientContext): void {
       void poll()
       return
     }
-    const timer = setTimeout(poll, POLL_ERROR_BACKOFF_MS)
-    pollTimer.push(timer)
+    backoff = setTimeout(() => { backoff = undefined; void poll() }, POLL_ERROR_BACKOFF_MS)
+  }
+
+  /**
+   * 立即续接一轮长轮询：退避定时器在等 → 取消并马上发；在途请求已陈旧
+   * （桌面窗口在托盘/最小化/被完全遮挡期间，Chromium 掐断页面的长轮询且
+   * 续接代码不再执行，窗口恢复可见也不会自己醒）→ 换代另起。
+   */
+  const kick = (): void => {
+    if (stopped) return
+    if (backoff !== undefined) {
+      clearTimeout(backoff)
+      backoff = undefined
+      void poll()
+      return
+    }
+    if (Date.now() - pollStartedAt >= STALE_POLL_MS) void poll()
+  }
+  // 页面重新可见/获得焦点/从 bfcache 与休眠恢复/网络恢复 → 补一轮长轮询。
+  // 实测（Electron 桌面壳）：窗口隐藏后页面的首次长轮询返回即停摆，此后
+  // 不再有请求——点击通知时服务端无等待者可唤醒，条目入队后永远没人取，
+  // 表现即"点了通知只置前窗口、不跳转会话"。
+  const onWake = (): void => {
+    if ((document as { visibilityState?: string }).visibilityState === 'hidden') return
+    kick()
+  }
+  const wakeTargets: [unknown, string][] = [[document, 'visibilitychange'], [document, 'resume'], [window, 'focus'], [window, 'pageshow'], [window, 'online']]
+  for (const [target, ev] of wakeTargets) {
+    const t = target as { addEventListener?: (e: string, fn: () => void) => void } | null | undefined
+    if (typeof t?.addEventListener === 'function') t.addEventListener(ev, onWake)
   }
   void poll()
   ctx.effect(() => () => {
     stopped = true
-    for (const t of pollTimer) clearTimeout(t)
+    if (backoff !== undefined) clearTimeout(backoff)
+    pollAbort?.abort()
+    for (const [target, ev] of wakeTargets) {
+      const t = target as { removeEventListener?: (e: string, fn: () => void) => void } | null | undefined
+      if (typeof t?.removeEventListener === 'function') t.removeEventListener(ev, onWake)
+    }
   }, 'turn-notify-client: focus poll')
 
   // ---- 2) 深链：本页从通知打开 → 聚焦 + 广播其它已开标签页 ----

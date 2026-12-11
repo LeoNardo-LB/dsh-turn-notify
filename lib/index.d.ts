@@ -142,6 +142,8 @@ export interface Config {
     bodyTemplate: string;
     rootOnly: boolean;
     skipGoalRounds: boolean;
+    /** 用户主动停止（或随父会话一并终止）的轮次结束不通知。 */
+    skipUserStops: boolean;
     goalQuietMs: number;
     waitForSubagents: boolean;
     subagentQuietMs: number;
@@ -155,6 +157,8 @@ export interface Config {
     /** 是否额外在正文左侧放 48×48 图标（appLogoOverride）。 */
     inlineIcon: boolean;
     minRunMs: number;
+    /** 聚焦通道与通知决策的诊断日志（%TEMP%\dsh-turn-notify.log）。 */
+    diagLog: boolean;
 }
 export declare const Config: Schema<Config>;
 /**
