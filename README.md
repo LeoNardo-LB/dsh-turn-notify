@@ -177,6 +177,15 @@ WinRT 类型加载——即解码/解析/转义全部正确，**仅 toast 的最
 
 ## 实现注记（0.2.2-dev.18+）
 
+- **DSH 0.3 路由准入（0.2.2-dev.22+）**：自 0.2.3-alpha.1 / 0.3 起，`webServer.register`
+  注册的路由默认 `auth: 'required'`，没有页面凭据的请求直接 401（无人做准入决策时
+  503）。本插件的端点要被桌面壳之外的进程调用——Windows 置前启动器
+  （`focus-raise.vbs` / `.ps1` 的 POST `/turn-notify/focus`）、balloon 点击回调——都
+  拿不到页面凭据，所以 5 条路由显式 `auth: 'anonymous'`。安全性不靠凭据而靠宿主的
+  来源围栏（Host 须为回环/绑定地址或受信主机，`Sec-Fetch-Site: cross-site` 拒绝，
+  Origin 若存在须与 Host 同源），对匿名路由照样生效；这些端点也只做"切换会话/回执"。
+  0.2.2 及更早宿主的 `register` 原样保存路由对象、不认识 `auth` 字段，向前兼容。
+
 - **切会话的 API**：DSH 0.2.2 客户端没有 `sessions.open`（会抛 `TypeError:
   sessions.open is not a function`，而且被重试逻辑吞掉），切换会话走
   `uiWorkspace.openSession(id)`；客户端两代都试，旧版才用 `sessions.open`。
@@ -264,6 +273,7 @@ turn-notify:
 
 | dsh 版本 | 状态 | 依据 |
 |---|---|---|
+| 0.3.0-rc.2 | ✅ 兼容，需插件 ≥ 0.2.2-dev.22 | **破坏性变更**：自 0.2.3-alpha.1 起 `webServer.register` 的路由默认 `auth: 'required'`（无页面凭据的请求 401；2026-12-15 在桌面版 0.3.0-rc.2 实测 `/turn-notify/*` 全部 401）。置前启动器与 balloon 点击回调拿不到页面凭据，dev.22 起 5 条路由显式 `auth: 'anonymous'`（宿主的 Host/Origin 来源围栏仍生效；0.2.2 忽略该字段）。订阅的五个事件、`turn/end` 载荷、goal `phase`/`activation`、`sessionTitle.get`、客户端 `sessions`/`uiWorkspace.openSession`、客户端模块格式在 0.3.0-alpha.1 与 0.2.2-rc.5 的 npm 产物间逐项比对无变化；官方 0.3.0-rc.1 升级说明列的两项插件适配项（agent-loop 工厂移除、SessionData 拆分）均不涉及本插件用到的面 |
 | 0.1.1-rc.2（V1） | ✅ 实机运行中 | web profile bundle 挂载（github: 依赖），通知/提示音/聚焦/goal 静默全场景在用 |
 | 0.1.2-alpha.5（V2） | ✅ 兼容（静态实证，实机验收待 V2 窗口） | 事件面 `session/event`、`goal/changed`、`session/disposed`、`agent/status` 两代全存活；`@deepseek-ai/dsh-agent` 包两代发布且仅类型引用；client 半为本地最小接口声明（零 runtime 包依赖），`dsh.client.inject` 的 runtime 行在 V2 为无害空引（arriveGraphRow 静默跳过） |
 | 0.2.0-rc.1 | ✅ 兼容（静态实证） | `@deepseek-ai/dsh-agent` 0.1.7-rc.2 与 0.2.0-rc.1 npm 产物逐字节一致；订阅的五个事件（`session/event`、`goal/changed`、`session/created`、`session/disposed`、`agent/status`）两代出现处数完全相同；会话格式迁移链无新增（最高 v3→v4） |
@@ -278,6 +288,13 @@ dsh plugin --profile web add github:LeoNardo-LB/dsh-turn-notify
 dsh plugin --profile web add /path/to/dsh-turn-notify
 # 卸载
 dsh plugin --profile web remove dsh-turn-notify
+# 更新到最新提交：让 profile 重新解析并重新钉住锁文件（插件管理器里"更新"等价）
+dsh plugin --profile web add github:LeoNardo-LB/dsh-turn-notify
+
+> **不要手工覆盖 profile 的 `node_modules/dsh-turn-notify`。** profile 的 `pnpm-lock.yaml`
+> 把 `github:` 依赖钉在首次安装时的提交上；手工覆盖的文件会在之后任何一次插件
+> 操作（安装/更新/链接别的插件，pnpm 按锁文件重装全部包）时被静默还原成旧提交，
+> 表现为"修复突然全部失效、回到旧版本"（2026-12-12 实际发生）。
 ```
 
 安装后**重启该 profile 的宿主进程**才加载（bundles 清单是启动时解析的；

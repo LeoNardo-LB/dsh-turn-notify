@@ -6,6 +6,7 @@
 //   D 模板渲染（titleTemplate/bodyTemplate 占位符）
 //   E 提问通知（v0.1.1）：真人提问进入会话即通知（会话标题+提问）
 //   G 子代理（parentSession 有值）不触发任何通知（rootOnly 回归锁）
+//   H0 路由准入：5 条 /turn-notify 路由显式 auth:'anonymous'（DSH 0.3 默认 required）
 // 运行：先 pnpm run build，再 node tests/goal-logic.mjs（无需实验 flag）
 import { Context } from '@deepseek-ai/cordis'
 import * as plugin from '../lib/index.js'
@@ -125,12 +126,20 @@ console.log('--- H: 聚焦通道（focus-wait 长轮询 + focus 广播入队）-
 //   H1 GET focus-wait 挂起期间 POST focus → 挂起请求被唤醒并带回条目
 //   H2 GET focus-wait 无新条目 → 挂起至 pollHoldMs 后空返回（config.presenceTimeoutMs=600 → hold=300ms）
 const routes = new Map()
-ctx.provide('webServer', { register: (route) => { routes.set(route.path, route.handler); return () => routes.delete(route.path) } })
+const routeAuth = new Map()
+ctx.provide('webServer', { register: (route) => { routes.set(route.path, route.handler); routeAuth.set(route.path, route.auth); return () => routes.delete(route.path) } })
 await sleep(50)
 const waitHandler = routes.get('/turn-notify/focus-wait')
 const postHandler = routes.get('/turn-notify/focus')
 assert.ok(typeof waitHandler === 'function', 'focus-wait 路由应已注册')
 assert.ok(typeof postHandler === 'function', 'focus 路由应已注册')
+//   H0 路由准入：DSH 0.2.3-alpha.1 / 0.3 起注册路由默认 auth:'required'（无页面凭据
+//      的请求 401）。置前启动器（focus-raise.vbs/.ps1）与 balloon 点击回调拿不到页面
+//      凭据，5 条路由必须显式声明匿名，否则点击通知后不切换会话（2026-12-15 实测 401）
+for (const p of ['/turn-notify/focus-wait', '/turn-notify/focus', '/turn-notify/click', '/turn-notify/notify-ack', '/turn-notify/clicked']) {
+  assert.equal(routeAuth.get(p), 'anonymous', '路由须显式匿名准入（DSH 0.3 默认 required）：' + p)
+}
+console.log('ROUTE-AUTH-OK：5 条路由均显式匿名准入（0.3 默认 required 的回归锁）')
 
 const makeRes = () => {
   let resolve

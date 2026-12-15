@@ -1055,7 +1055,15 @@ export function apply(ctx: Context, config: Config) {
     end(body?: unknown): void
   }
   interface WebServerLike {
-    register(route: { kind: 'exact' | 'prefix'; path: string; handler: (req: unknown, res: FocusRes) => void }): () => void
+    /**
+     * DSH 0.2.3-alpha.1 / 0.3 起，注册路由默认 auth: 'required'（须带页面凭据），
+     * 无凭据请求直接 401。本插件的端点要被桌面壳之外的进程调用——置前启动器
+     * （focus-raise.vbs / .ps1）、balloon 点击回调——都拿不到页面凭据，所以显式
+     * 声明匿名：宿主的来源围栏（Host 须为回环/绑定地址、Origin 同源）对匿名
+     * 路由照样生效，这些端点也只做"切换会话/回执"，不读写任何数据。0.2.2 及
+     * 更早宿主忽略该字段。
+     */
+    register(route: { kind: 'exact' | 'prefix'; path: string; auth?: 'anonymous' | 'required' | 'deny'; handler: (req: unknown, res: FocusRes) => void }): () => void
     getOrigin?(): string
   }
   ctx.inject(['webServer'], (scope) => {
@@ -1065,6 +1073,7 @@ export function apply(ctx: Context, config: Config) {
     } catch { /* 监听未就绪：保持配置兜底 */ }
     const disposeWait = wsCtx.webServer.register({
       kind: 'exact',
+      auth: 'anonymous',
       path: '/turn-notify/focus-wait',
       handler: (req, res) => {
         const url = new URL((req as { url?: string }).url ?? '/', 'http://x')
@@ -1127,6 +1136,7 @@ export function apply(ctx: Context, config: Config) {
     })
     const disposePost = wsCtx.webServer.register({
       kind: 'exact',
+      auth: 'anonymous',
       path: '/turn-notify/focus',
       handler: (req, res) => {
         const chunks: Buffer[] = []
@@ -1172,6 +1182,7 @@ export function apply(ctx: Context, config: Config) {
     // 在线 → open:false → 点击无任何效果。
     const disposeClick = wsCtx.webServer.register({
       kind: 'exact',
+      auth: 'anonymous',
       path: '/turn-notify/click',
       handler: (req, res) => {
         const chunks: Buffer[] = []
@@ -1235,6 +1246,7 @@ export function apply(ctx: Context, config: Config) {
     // 未按期到达 → enqueueNotifyEntry 的超时兜底走平台通道（宁重复不丢失）
     const disposeNotifyAck = wsCtx.webServer.register({
       kind: 'exact',
+      auth: 'anonymous',
       path: '/turn-notify/notify-ack',
       handler: (req, res) => {
         readJsonBody(req, (body) => {
@@ -1258,6 +1270,7 @@ export function apply(ctx: Context, config: Config) {
     // 协议激活把桌面窗口幂等置前（OS 激活未生效时的保险丝）
     const disposeClicked = wsCtx.webServer.register({
       kind: 'exact',
+      auth: 'anonymous',
       path: '/turn-notify/clicked',
       handler: (req, res) => {
         readJsonBody(req, (body) => {
