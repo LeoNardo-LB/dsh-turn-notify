@@ -1,6 +1,6 @@
 {
   "name": "dsh-turn-notify",
-  "description": "DSH bundle plugin: desktop notification (session title + first N chars of the user prompt) / sound / bell / custom command when the agent truly stops for user input (goal auto-continuation rounds stay silent). Cross-platform: Linux notify-send, macOS osascript, Windows toast.",
+  "description": "轮次提醒：DSH 插件，agent 真正停下等待用户输入时发出桌面通知（会话标题 + 回复开头）/ 提示音 / 铃 / 自定义命令，goal 自动续跑轮保持静默；跨平台：Linux notify-send、macOS osascript、Windows toast。",
   "version": "0.2.2-dev.22",
   "type": "module",
   "main": "lib/index.js",
@@ -14,11 +14,13 @@
       "types": "./lib/client.d.ts",
       "default": "./lib/client.js"
     },
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "locale"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build-client.mjs",

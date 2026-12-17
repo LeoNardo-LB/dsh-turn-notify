@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Turn notifier",
+    "description": "Raises a desktop notification and sound (optional terminal bell or custom command) when the agent truly stops for your input, showing the session title plus the start of its reply; click the notification to jump back to that session. Stays silent for goal auto-continuation rounds, while background subagents are still running, and for turns you stopped yourself. Uses native notifications when the desktop app is present. Works after install and a host restart with nothing to configure; options live under turn-notify: in ~/.dsh/settings.yaml (hot-reloaded). Turning the plugin off silences all reminders."
+  }
+}

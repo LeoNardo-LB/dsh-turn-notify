@@ -1,4 +1,6 @@
-# dsh-turn-notify
+# 轮次提醒（dsh-turn-notify）
+
+> 中文名「轮次提醒」；包名 `dsh-turn-notify`，在插件管理器中显示为中文名。
 
 DSH bundle 插件：**提问到达时 + agent 真正停下等用户输入时发出通知**。
 弥补 dsh 没有任何原生 turn 提示通道的问题（已核验至 0.2.1-rc.2）。
@@ -151,7 +153,7 @@ dsh 桌面 app（Electron）的内嵌页面与 web 页同源注入本插件 clie
   macos Glass.aiff；**windows = 通知自带的系统通知音（单音源，不额外
   发声）**。显式配置文件时 windows 会静音通知、用 SoundPlayer 播该文件
   （此时点击机制自动落到 toast 模式，见 `windowsClickMode`）。
-- `notifyOnQuestion`（默认开）+ `questionTitleTemplate` /
+- `notifyOnQuestion`（默认关）+ `questionTitleTemplate` /
   `questionBodyTemplate` / `questionSoundFile`：提问通知开关与
   内容/音效（见上节）。
 
@@ -315,8 +317,6 @@ dev/beta 同号）。所有升版经 `scripts/version.sh dev|beta|stable` 完成
 非法跳转直接报错；`--push` 一并推送提交与标签。完整规则与状态机图见
 [docs/VERSIONING.md](docs/VERSIONING.md)。
 
-## 开发
-
 ## 点击通知 → 回到会话（聚焦通道）
 
 目标：**页面已开则复用（Linux 零浏览器启动），落地必达正确会话**。
@@ -394,6 +394,8 @@ Windows 音效（单音源原则，默认 = 系统通知音）：默认（soundF
 - **Windows**：`node tests/windows-click.mjs [--auto]` —— 投递与插件同源的
   protocol-launch toast，点击（默认人工，`--auto` 尝试 UIA 自动点击会动鼠标）后
   默认浏览器打开深链，监听器收到即 PASS。
+
+## 开发
 
 验证矩阵：`node tests/goal-logic.mjs`（goal 判别仿真 + 聚焦通道路由级
 验证：长轮询挂起/唤醒、balloon click 端点 open 语义，任意平台）、
